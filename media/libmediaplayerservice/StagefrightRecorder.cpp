@@ -54,6 +54,7 @@
 #include <media/stagefright/MediaCodecConstants.h>
 #include <media/stagefright/MediaDefs.h>
 #include <media/stagefright/MediaCodecList.h>
+#include <media/stagefright/MediaMetricsAParcel.h>
 #include <media/stagefright/MetaData.h>
 #include <media/stagefright/MediaCodecSource.h>
 #include <media/stagefright/OggWriter.h>
@@ -1973,13 +1974,13 @@ status_t StagefrightRecorder::setupCameraSource(
 
         mCameraSourceTimeLapse = CameraSourceTimeLapse::CreateFromCamera(
                 mCamera, mCameraProxy, mCameraId, clientName, uid, pid, videoSize, mFrameRate,
-                mediaflagtools::mediaSurfaceToCameraSurfaceType(mPreviewSurface),
+                mediaflagtools::surfaceTypeToSurface(mPreviewSurface),
                 std::llround(1e6 / mCaptureFps));
         *cameraSource = mCameraSourceTimeLapse;
     } else {
         *cameraSource = CameraSource::CreateFromCamera(
                 mCamera, mCameraProxy, mCameraId, clientName, uid, pid, videoSize, mFrameRate,
-                mediaflagtools::mediaSurfaceToCameraSurfaceType(mPreviewSurface));
+                mediaflagtools::surfaceTypeToSurface(mPreviewSurface));
     }
     mCamera.clear();
     mCameraProxy.clear();
@@ -2606,7 +2607,7 @@ status_t StagefrightRecorder::getMetrics(Parcel *reply) {
     }
 
     updateMetrics();
-    mMetricsItem->writeToParcel(reply);
+    (void) MediaMetricsToParcel(mMetricsItem, reply); // failure is logged by method
     return OK;
 }
 

@@ -27,7 +27,6 @@
 #include <list>
 #include <numeric>
 #include <thread>
-#include <regex>
 
 #include <android_media_codec.h>
 #include <android_media_tv_flags.h>
@@ -96,10 +95,6 @@ constexpr uint32_t kSourceMemoryMapSize = 16;
 // This is for keeping IGBP's buffer dropping logic in legacy mode other
 // than making it non-blocking. Do not change this value.
 const static size_t kDequeueTimeoutNs = 0;
-// If app goes into background, decoding paused. we have WA logic in HAL to sleep some actions.
-// This value is to monitor if decoding is paused then we can signal a new empty work to HAL
-// after app resume to foreground to notify HAL something
-const static uint64_t kPipelinePausedTimeoutMs = 500;
 
 static bool areRenderMetricsEnabled() {
     std::string v = GetServerConfigurableFlag("media_native", "render_metrics_enabled", "false");
@@ -399,7 +394,6 @@ CCodecBufferChannel::CCodecBufferChannel(const std::shared_ptr<CCodecCallback>& 
       mRenderingDepth(3u),
       mMetaMode(MODE_NONE),
       mInputMetEos(false),
-      mLastInputBufferAvailableTs(0u),
       mSendEncryptedInfoBuffer(false),
       mSendEncryptionInfo(false),
       mSendEncryptionKeyHandle(false) {
@@ -423,17 +417,11 @@ CCodecBufferChannel::CCodecBufferChannel(const std::shared_ptr<CCodecCallback>& 
         Mutexed<BlockPools>::Locked pools(mBlockPools);
         pools->outputPoolId = C2BlockPool::BASIC_LINEAR;
     }
-    if (android::media::codec::provider_->rendering_depth_removal()) {
-        constexpr int kAndroidApi202404 = 202404;
-        int vendorVersion = ::android::base::GetIntProperty("ro.vendor.api_level", -1);
-        using ::android::sysprop::MediaProperties::codec2_remove_rendering_depth;
-        if (vendorVersion > kAndroidApi202404 || codec2_remove_rendering_depth().value_or(false)) {
-            mRenderingDepth = 0;
-        }
-    } else {
-        std::string value = GetServerConfigurableFlag(
-                "media_native", "ccodec_rendering_depth", "3");
-        android::base::ParseInt(value, &mRenderingDepth);
+    constexpr int kAndroidApi202404 = 202404;
+    int vendorVersion = ::android::base::GetIntProperty("ro.vendor.api_level", -1);
+    using ::android::sysprop::MediaProperties::codec2_remove_rendering_depth;
+    if (vendorVersion > kAndroidApi202404 || codec2_remove_rendering_depth().value_or(false)) {
+        mRenderingDepth = 0;
     }
     mOutputSurface.lock()->maxDequeueBuffers = kSmoothnessFactor + mRenderingDepth;
 }
@@ -604,6 +592,7 @@ status_t CCodecBufferChannel::queueInputBufferInternal(
         flags |= C2FrameData::FLAG_END_OF_STREAM;
     }
     if (usesFrameReassembler) {
+        std::lock_guard<std::mutex> lock(mParamsToBeSetLock);
         if (!items.empty()) {
             items.front()->input.configUpdate = std::move(mParamsToBeSet);
             mFrameIndex = (items.back()->input.ordinal.frameIndex + 1).peek();
@@ -622,7 +611,47 @@ status_t CCodecBufferChannel::queueInputBufferInternal(
             }
         }
 
-        work->input.configUpdate = std::move(mParamsToBeSet);
+        {
+            std::lock_guard<std::mutex> lock(mParamsToBeSetLock);
+            if (android::media::codec::provider_->agtm_metadata()) {
+                uint64_t frameIndex = work->input.ordinal.frameIndex.peeku();
+                if (!mParamsToBeSet.empty()) {
+                    std::lock_guard<std::mutex> lock(mPerFrameMetadatasLock);
+                    FrameMetadata &frameMeta = mPerFrameMetadatas[frameIndex];
+                    for (std::unique_ptr<C2Param> &param : mParamsToBeSet) {
+                        if (!param || !(*param)) {
+                            continue;
+                        }
+                        C2Param::Index index = param->index();
+                        if (param->forInput()) {
+                            index = index.withPort(true /* output */);
+                        }
+
+                        bool isLocal = false;
+                        {
+                            std::lock_guard<std::mutex> lock(mLocalParamIndicesLock);
+                            isLocal = mLocalParamIndices.count(index);
+                        }
+                        if (isLocal) {
+                            // Keep a copy of local params and convert to output.
+                            std::unique_ptr<C2Param> outputParam;
+                            if (param->forStream()) {
+                                outputParam = C2Param::CopyAsStream(*param, true /* output */,
+                                                                    param->stream());
+                            } else if (param->forPort()) {
+                                outputParam = C2Param::CopyAsPort(*param, true /* output */);
+                            } else {
+                                outputParam = C2Param::Copy(*param);
+                            }
+                            if (outputParam) {
+                                frameMeta.params.push_back(std::move(outputParam));
+                            }
+                        }
+                    }
+                }
+            }
+            work->input.configUpdate = std::move(mParamsToBeSet);
+        }
         if (tunnelFirstFrame) {
             C2StreamTunnelHoldRender::input tunnelHoldRender{
                 0u /* stream */,
@@ -691,11 +720,60 @@ status_t CCodecBufferChannel::setParameters(std::vector<std::unique_ptr<C2Param>
         ALOGD("[%s] setParameters is only supported in the running state.", mName);
         return -ENOSYS;
     }
-    mParamsToBeSet.insert(mParamsToBeSet.end(),
-                          std::make_move_iterator(params.begin()),
-                          std::make_move_iterator(params.end()));
+    {
+        std::lock_guard<std::mutex> lock(mParamsToBeSetLock);
+        mParamsToBeSet.insert(mParamsToBeSet.end(), std::make_move_iterator(params.begin()),
+                              std::make_move_iterator(params.end()));
+    }
     params.clear();
     return OK;
+}
+
+void CCodecBufferChannel::setLocalParamIndices(const std::set<C2Param::Index> &indices) {
+    std::lock_guard<std::mutex> lock(mLocalParamIndicesLock);
+    mLocalParamIndices = indices;
+}
+
+std::set<C2Param::Index> CCodecBufferChannel::getLocalParamIndices() {
+    std::lock_guard<std::mutex> lock(mLocalParamIndicesLock);
+    return mLocalParamIndices;
+}
+
+void CCodecBufferChannel::removeLocalParamIndices(const std::set<C2Param::Index> &indices) {
+    if (indices.empty()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mLocalParamIndicesLock);
+        for (C2Param::Index index : indices) {
+            mLocalParamIndices.erase(index);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(mPerFrameMetadatasLock);
+        for (auto &entry : mPerFrameMetadatas) {
+            FrameMetadata &frameMeta = entry.second;
+            std::vector<std::unique_ptr<C2Param>> filtered;
+            for (std::unique_ptr<C2Param> &param : frameMeta.params) {
+                if (param && indices.count(param->index()) == 0) {
+                    filtered.push_back(std::move(param));
+                }
+            }
+            frameMeta.params = std::move(filtered);
+        }
+    }
+}
+
+std::vector<std::unique_ptr<C2Param>> CCodecBufferChannel::getAndErasePerFrameParams(
+        c2_cntr64_t frameIndex) {
+    std::lock_guard<std::mutex> lock(mPerFrameMetadatasLock);
+    auto it = mPerFrameMetadatas.find(frameIndex.peeku());
+    if (it == mPerFrameMetadatas.end()) {
+        return {};
+    }
+    std::vector<std::unique_ptr<C2Param>> result = std::move(it->second.params);
+    mPerFrameMetadatas.erase(it);
+    return std::move(result);
 }
 
 status_t CCodecBufferChannel::attachBuffer(
@@ -952,15 +1030,21 @@ status_t CCodecBufferChannel::attachEncryptedBuffer(
         }
     }
 
+    size_t allocSize = std::max(static_cast<size_t>(blockSize), size);
+    if (allocSize > kMaxLinearBufferSize) {
+        ALOGE("[%s] attachEncryptedBuffer: allocSize %zu exceeds kMaxLinearBufferSize %zu",
+              mName, allocSize, kMaxLinearBufferSize);
+        return NO_MEMORY;
+    }
     c2_status_t err = pool->fetchLinearBlock(
-            blockSize, secure ? kSecureUsage : kDefaultReadWriteUsage, &block);
+            allocSize, secure ? kSecureUsage : kDefaultReadWriteUsage, &block);
     if (err != C2_OK) {
         ALOGI("[%s] attachEncryptedBuffer: fetchLinearBlock failed: size = %zu (%s) err = %d",
-              mName, (size_t)blockSize, secure ? "secure" : "non-secure", err);
+              mName, (size_t)allocSize, secure ? "secure" : "non-secure", err);
         return NO_MEMORY;
     }
     if (!secure) {
-        ensureDecryptDestination(blockSize);
+        ensureDecryptDestination(allocSize);
     }
 
     std::vector<std::shared_ptr<C2Info>> c2Infos;
@@ -1445,38 +1529,13 @@ status_t CCodecBufferChannel::queueSecureInputBuffers(
     return queueInputBufferInternal(buffer, block, {}, bufferSize);
 }
 
-void CCodecBufferChannel::queueDummyWork() {
-    std::unique_ptr<C2Work> work(new C2Work);
-    // WA: signal a empty work to HAL to trigger specific event, but totally drop the work
-    work->input.flags = C2FrameData::FLAG_DROP_FRAME;
-    std::list<std::unique_ptr<C2Work>> items;
-    items.push_back(std::move(work));
-    (void)mComponent->queue(&items);
-}
-
 void CCodecBufferChannel::feedInputBufferIfAvailable() {
     QueueGuard guard(mSync);
     if (!guard.isRunning()) {
         ALOGV("[%s] We're not running --- no input buffer reported", mName);
         return;
     }
-
     feedInputBufferIfAvailableInternal();
-
-    // limit this WA to qc hw decoder only
-    // if feedInputBufferIfAvailableInternal() successfully (has available input buffer),
-    // mLastInputBufferAvailableTs would be updated. otherwise, not input buffer available
-    std::regex pattern{"c2\\.(mtk|qti)\\..*\\.decoder.*"};
-    if (std::regex_match(mComponentName, pattern)) {
-        std::lock_guard<std::mutex> tsLock(mTsLock);
-        uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                PipelineWatcher::Clock::now().time_since_epoch()).count();
-        if (now - mLastInputBufferAvailableTs > kPipelinePausedTimeoutMs) {
-            ALOGV("long time elapsed since last input available, let's queue a specific work to "
-                    "HAL to notify something");
-            queueDummyWork();
-        }
-    }
 }
 
 void CCodecBufferChannel::feedInputBufferIfAvailableInternal() {
@@ -1500,7 +1559,12 @@ void CCodecBufferChannel::feedInputBufferIfAvailableInternal() {
         }
         return false;
     }();
-    if (android::media::codec::provider_->input_surface_throttle()) {
+    if (android::media::codec::provider_->input_surface_throttle_fix()) {
+        if (outputFull) {
+            return;
+        }
+    }
+    {
         Mutexed<InputSurface>::Locked inputSurface(mInputSurface);
         if (inputSurface->surface) {
             if (inputSurface->numProcessingBuffersBalance <= numOutputSlots) {
@@ -1511,9 +1575,12 @@ void CCodecBufferChannel::feedInputBufferIfAvailableInternal() {
             }
         }
     }
-    if (outputFull) {
-        return;
+    if (!android::media::codec::provider_->input_surface_throttle_fix()) {
+        if (outputFull) {
+            return;
+        }
     }
+
     size_t numActiveSlots = 0;
     while (!mPipelineWatcher.lock()->pipelineFull()) {
         sp<MediaCodecBuffer> inBuffer;
@@ -1529,13 +1596,6 @@ void CCodecBufferChannel::feedInputBufferIfAvailableInternal() {
                 break;
             }
         }
-
-        {
-            std::lock_guard<std::mutex> tsLock(mTsLock);
-            mLastInputBufferAvailableTs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    PipelineWatcher::Clock::now().time_since_epoch()).count();
-        }
-
         ALOGV("[%s] new input index = %zu [%p]", mName, index, inBuffer.get());
         mCallback->onInputBufferAvailable(index, inBuffer);
     }
@@ -1703,6 +1763,17 @@ status_t CCodecBufferChannel::renderOutputBuffer(
     }
 
     // TODO: revisit this after C2Fence implementation.
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+    SurfaceQueueBufferInput qbi;
+    qbi.fence = fence;
+    qbi.dataSpace = dataSpace;
+    qbi.timestamp = timestampNs;
+    qbi.crop = Rect(blocks.front().crop().left, blocks.front().crop().top,
+                    blocks.front().crop().right(), blocks.front().crop().bottom());
+    qbi.scalingMode = videoScalingMode;
+    qbi.transform = transform;
+    qbi.stickyTransform = 0;
+#else
     IGraphicBufferProducer::QueueBufferInput qbi(
             timestampNs,
             false, // droppable
@@ -1714,6 +1785,7 @@ status_t CCodecBufferChannel::renderOutputBuffer(
             videoScalingMode,
             transform,
             fence, 0);
+#endif
     if (hdrStaticInfo || hdrDynamicInfo) {
         HdrMetadata hdr;
         if (hdrStaticInfo) {
@@ -1763,21 +1835,25 @@ status_t CCodecBufferChannel::renderOutputBuffer(
                     hdrDynamicInfo->m.data,
                     hdrDynamicInfo->m.data + hdrDynamicInfo->flexCount());
         }
-        qbi.setHdrMetadata(hdr);
+        qbi.hdrMetadata = hdr;
     }
     SetMetadataToGralloc4Handle(dataSpace, hdrStaticInfo, hdrDynamicInfo, block);
 
-    qbi.setSurfaceDamage(Region::INVALID_REGION); // we don't have dirty regions
+    qbi.surfaceDamage = Region::INVALID_REGION;  // we don't have dirty regions
     qbi.getFrameTimestamps = true; // we need to know when a frame is rendered
 
     int64_t pictureProfileHandle;
     if (android::media::tv::flags::apply_picture_profiles() &&
                 buffer->format()->findInt64(KEY_PICTURE_PROFILE_HANDLE, &pictureProfileHandle)) {
         PictureProfileHandle handle(static_cast<PictureProfileId>(pictureProfileHandle));
-        qbi.setPictureProfileHandle(handle);
+        qbi.pictureProfileHandle = handle;
     }
 
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+    SurfaceQueueBufferOutput qbo;
+#else
     IGraphicBufferProducer::QueueBufferOutput qbo;
+#endif
     status_t result = std::atomic_load(&mComponent)->queueToOutputSurface(block, qbi, &qbo);
     if (result != OK) {
         ALOGI("[%s] queueBuffer failed: %d", mName, result);
@@ -1796,8 +1872,12 @@ status_t CCodecBufferChannel::renderOutputBuffer(
     int64_t mediaTimeUs = 0;
     (void)buffer->meta()->findInt64("timeUs", &mediaTimeUs);
     if (mAreRenderMetricsEnabled && mIsSurfaceToDisplay) {
-        trackReleasedFrame(qbo, mediaTimeUs, timestampNs);
+        trackReleasedFrame(qbo.nextFrameNumber, mediaTimeUs, timestampNs);
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+        processRenderedFrames();
+#else
         processRenderedFrames(qbo.frameTimestamps);
+#endif
     } else {
         // When the surface is an intermediate surface, onFrameRendered is triggered immediately
         // when the frame is queued to the non-display surface
@@ -1825,10 +1905,15 @@ void CCodecBufferChannel::initializeFrameTrackingFor(ANativeWindow * window) {
     if (!mHasPresentFenceTimes) {
         ALOGI("Using latch times for frame rendered signals - present fences not supported");
     }
+
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+    sp<Surface> surface = Surface::from(window);
+    surface->enableFrameTimestamps(true);
+#endif
 }
 
-void CCodecBufferChannel::trackReleasedFrame(const IGraphicBufferProducer::QueueBufferOutput& qbo,
-                                             int64_t mediaTimeUs, int64_t desiredRenderTimeNs) {
+void CCodecBufferChannel::trackReleasedFrame(uint64_t nextFrameNumber, int64_t mediaTimeUs,
+                                             int64_t desiredRenderTimeNs) {
     // If the render time is earlier than now, then we're suggesting it should be rendered ASAP,
     // so track the frame as if the desired render time is now.
     int64_t nowNs = systemTime(SYSTEM_TIME_MONOTONIC);
@@ -1847,14 +1932,51 @@ void CCodecBufferChannel::trackReleasedFrame(const IGraphicBufferProducer::Queue
     // We've just queued a frame to the surface, so keep track of it and later check to see if it is
     // actually rendered.
     TrackedFrame frame;
-    frame.number = qbo.nextFrameNumber - 1;
+    frame.number = nextFrameNumber - 1;
     frame.mediaTimeUs = mediaTimeUs;
     frame.desiredRenderTimeNs = desiredRenderTimeNs;
     frame.latchTime = -1;
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+    frame.displayPresentTime = -1;
+#else
     frame.presentFence = nullptr;
+#endif
     mTrackedFrames.push_back(frame);
 }
 
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+void CCodecBufferChannel::processRenderedFrames() {
+    std::shared_ptr<Codec2Client::Component> comp = std::atomic_load(&mComponent);
+    if (comp == nullptr) {
+        return;
+    }
+
+    for (auto& frame : mTrackedFrames) {
+        comp->getFrameTimestamps(frame.number, &frame.latchTime, &frame.displayPresentTime);
+        // getFrameTimestamps will refresh internal history, so we don't
+        // need a separate presentFence field update here as getRenderTimeNs
+        // uses the updated history.
+    }
+
+    // Scan all frames and check to see if the frames that SHOULD have been rendered by now, have,
+    // in fact, been rendered.
+    int64_t nowNs = systemTime(SYSTEM_TIME_MONOTONIC);
+    while (!mTrackedFrames.empty()) {
+        TrackedFrame& frame = mTrackedFrames.front();
+        // Frames that should have been rendered at least 100ms in the past are checked
+        if (frame.desiredRenderTimeNs > nowNs - 100 * 1000 * 1000LL) {
+            break;
+        }
+
+        // If we don't have a render time by now, then consider the frame as dropped
+        int64_t renderTimeNs = getRenderTimeNs(frame);
+        if (renderTimeNs != -1) {
+            mCCodecCallback->onOutputFramesRendered(frame.mediaTimeUs, renderTimeNs);
+        }
+        mTrackedFrames.pop_front();
+    }
+}
+#else
 void CCodecBufferChannel::processRenderedFrames(const FrameEventHistoryDelta& deltas) {
     // Grab the latch times and present fences from the frame event deltas
     for (const auto& delta : deltas) {
@@ -1884,6 +2006,7 @@ void CCodecBufferChannel::processRenderedFrames(const FrameEventHistoryDelta& de
         mTrackedFrames.pop_front();
     }
 }
+#endif
 
 int64_t CCodecBufferChannel::getRenderTimeNs(const TrackedFrame& frame) {
     // If the device doesn't have accurate present fence times, then use the latch time as a proxy
@@ -1895,6 +2018,14 @@ int64_t CCodecBufferChannel::getRenderTimeNs(const TrackedFrame& frame) {
         return frame.latchTime;
     }
 
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+    if (frame.displayPresentTime < 0) {
+        ALOGV("display present time not yet available for frame %d (status: %" PRId64 ")",
+              (int)frame.number, (int64_t)frame.displayPresentTime);
+        return -1;
+    }
+    return frame.displayPresentTime;
+#else
     if (frame.presentFence == nullptr) {
         ALOGW("no present fence for frame %d", (int) frame.number);
         return -1;
@@ -1913,12 +2044,17 @@ int64_t CCodecBufferChannel::getRenderTimeNs(const TrackedFrame& frame) {
     }
 
     return actualRenderTimeNs;
+#endif
 }
 
 void CCodecBufferChannel::pollForRenderedBuffers() {
+#if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
+    processRenderedFrames();
+#else
     FrameEventHistoryDelta delta;
     std::atomic_load(&mComponent)->pollForRenderedFrames(&delta);
     processRenderedFrames(delta);
+#endif
 }
 
 void CCodecBufferChannel::onBufferReleasedFromOutputSurface(uint32_t generation) {
@@ -2301,15 +2437,14 @@ status_t CCodecBufferChannel::start(
     }
 
     if (outputFormat != nullptr) {
-        sp<IGraphicBufferProducer> outputSurface;
+        sp<Surface> outputSurface;
         uint32_t outputGeneration;
         int maxDequeueCount = 0;
         {
             Mutexed<OutputSurface>::Locked output(mOutputSurface);
             maxDequeueCount = output->maxDequeueBuffers = numOutputSlots +
                     reorderDepth.value + mRenderingDepth;
-            outputSurface = output->surface ?
-                    output->surface->getIGraphicBufferProducer() : nullptr;
+            outputSurface = output->surface;
             if (outputSurface) {
                 (void)SurfaceCallbackHandler::GetInstance();
                 output->surface->setDequeueTimeout(kDequeueTimeoutNs);
@@ -2472,16 +2607,6 @@ status_t CCodecBufferChannel::start(
         }
 
         if (oStreamFormat.value == C2BufferData::LINEAR) {
-            if (android::media::codec::provider_->remove_arraymode_for_linear_output_buffers() ==
-                    false) {
-                if (buffersBoundToCodec) {
-                    // WORKAROUND: if we're using early CSD workaround we convert to
-                    //             array mode, to appease apps assuming the output
-                    //             buffers to be of the same size.
-                    output->buffers = output->buffers->toArrayMode(numOutputSlots);
-                }
-            }
-
             int32_t channelCount;
             int32_t sampleRate;
             if (outputFormat->findInt32(KEY_CHANNEL_COUNT, &channelCount)
@@ -2638,14 +2763,6 @@ status_t CCodecBufferChannel::requestInitialInputBuffers(
         clientInputBuffers.erase(minIndex);
     }
 
-    if (!clientInputBuffers.empty()) {
-        {
-            std::lock_guard<std::mutex> tsLock(mTsLock);
-            mLastInputBufferAvailableTs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    PipelineWatcher::Clock::now().time_since_epoch()).count();
-        }
-    }
-
     for (const auto &[index, buffer] : clientInputBuffers) {
         mCallback->onInputBufferAvailable(index, buffer);
     }
@@ -2719,6 +2836,12 @@ void CCodecBufferChannel::release() {
 
 void CCodecBufferChannel::flush(const std::list<std::unique_ptr<C2Work>> &flushedWork) {
     ALOGV("[%s] flush", mName);
+    {
+        std::lock_guard<std::mutex> lock(mPerFrameMetadatasLock);
+        for (const std::unique_ptr<C2Work> &work : flushedWork) {
+            mPerFrameMetadatas.erase(work->input.ordinal.frameIndex.peeku());
+        }
+    }
     std::list<std::unique_ptr<C2Work>> configs;
     mInput.lock()->lastFlushIndex = mFrameIndex.load(std::memory_order_relaxed);
     {
@@ -2835,16 +2958,7 @@ bool CCodecBufferChannel::handleWork(
 
     if (work->result == C2_OK){
         notifyClient = true;
-    } else if (work->result == C2_OMITTED) {
-        ALOGV("[%s] empty work returned; omitted.", mName);
-        return false; // omitted
     } else if (work->result == C2_NOT_FOUND) {
-        if (work->input.flags & C2FrameData::FLAG_DROP_FRAME) {
-            // NOTE: This is to solve backward compatibility issue of queueDummyWork. If no HAL fix,
-            //       we will receive C2_NOT_FOUND here and then issue fatal error to MediaCodec
-            ALOGV("[%s] empty work returned; omitted.", mName);
-            return false; // omitted
-        }
         ALOGD("[%s] flushed work; ignored.", mName);
     } else {
         // C2_OK and C2_NOT_FOUND are the only results that we accept for processing
@@ -3244,7 +3358,7 @@ void CCodecBufferChannel::sendOutputBuffers() {
             [[fallthrough]];
         }
         case OutputBuffers::DISCARD: {
-            if (mHasInputSurface && android::media::codec::provider_->input_surface_throttle()) {
+            if (mHasInputSurface) {
                 Mutexed<InputSurface>::Locked inputSurface(mInputSurface);
                 --inputSurface->numProcessingBuffersBalance;
                 ALOGV("[%s] onWorkDone: numProcessingBuffersBalance = %lld",
@@ -3283,9 +3397,8 @@ void CCodecBufferChannel::sendOutputBuffers() {
     }
 }
 
-status_t CCodecBufferChannel::setSurface(const sp<Surface> &newSurface,
-                                         uint32_t generation, bool pushBlankBuffer) {
-    sp<IGraphicBufferProducer> producer;
+status_t CCodecBufferChannel::setSurface(const sp<Surface>& newSurface, uint32_t generation,
+                                         bool pushBlankBuffer) {
     int maxDequeueCount;
     sp<Surface> oldSurface;
     {
@@ -3298,7 +3411,6 @@ status_t CCodecBufferChannel::setSurface(const sp<Surface> &newSurface,
         newSurface->setScalingMode(NATIVE_WINDOW_SCALING_MODE_SCALE_TO_WINDOW);
         newSurface->setDequeueTimeout(kDequeueTimeoutNs);
         newSurface->setMaxDequeuedBufferCount(maxDequeueCount);
-        producer = newSurface->getIGraphicBufferProducer();
     } else {
         ALOGE("[%s] setting output surface to null", mName);
         return INVALID_OPERATION;
@@ -3313,11 +3425,9 @@ status_t CCodecBufferChannel::setSurface(const sp<Surface> &newSurface,
     }
 
     if (outputPoolIntf) {
-        if (std::atomic_load(&mComponent)->setOutputSurface(
-                outputPoolId,
-                producer,
-                generation,
-                maxDequeueCount) != C2_OK) {
+        if (std::atomic_load(&mComponent)
+                    ->setOutputSurface(outputPoolId, newSurface, generation, maxDequeueCount) !=
+            C2_OK) {
             ALOGI("[%s] setSurface: component setOutputSurface failed", mName);
             return INVALID_OPERATION;
         }
@@ -3351,7 +3461,7 @@ PipelineWatcher::Clock::duration CCodecBufferChannel::elapsed() {
     size_t outputDelay = mOutput.lock()->outputDelay;
     {
         Mutexed<Input>::Locked input(mInput);
-        n = input->inputDelay + input->pipelineDelay + outputDelay + kSmoothnessFactor;
+        n = input->inputDelay + input->pipelineDelay + outputDelay;
     }
     return mPipelineWatcher.lock()->elapsed(PipelineWatcher::Clock::now(), n);
 }

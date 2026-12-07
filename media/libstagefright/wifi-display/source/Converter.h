@@ -20,10 +20,11 @@
 
 #include <media/stagefright/foundation/AHandler.h>
 
+#include <gui/Flags.h>
+
 namespace android {
 
 struct ABuffer;
-#include <gui/Flags.h>
 struct MediaCodec;
 class MediaCodecBuffer;
 

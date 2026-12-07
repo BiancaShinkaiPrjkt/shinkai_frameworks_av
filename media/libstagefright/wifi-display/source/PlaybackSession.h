@@ -24,11 +24,12 @@
 
 #include <utils/String16.h>
 
+#include <gui/Flags.h>
+
 namespace android {
 
 struct ABuffer;
 struct IHDCP;
-#include <gui/Flags.h>
 class IGraphicBufferProducer;
 struct MediaPuller;
 struct MediaSource;

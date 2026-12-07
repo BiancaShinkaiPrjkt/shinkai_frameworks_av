@@ -19,6 +19,7 @@
 #include <utils/Log.h>
 
 #include "PlaybackSession.h"
+#include <gui/Surface.h>
 
 #include "Converter.h"
 #include "MediaPuller.h"
@@ -1091,8 +1092,8 @@ status_t WifiDisplaySource::PlaybackSession::addAudioSource(bool usePCMAudio) {
     return OK;
 }
 
-sp<IGraphicBufferProducer> WifiDisplaySource::PlaybackSession::getSurfaceTexture() {
-    return mProducer;
+sp<MediaSurfaceType> WifiDisplaySource::PlaybackSession::getSurfaceTexture() {
+    return mediaflagtools::igbpToSurfaceType(mProducer);
 }
 
 void WifiDisplaySource::PlaybackSession::requestIDRFrame() {

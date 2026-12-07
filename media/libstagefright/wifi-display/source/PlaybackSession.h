@@ -28,6 +28,7 @@ namespace android {
 
 struct ABuffer;
 struct IHDCP;
+#include <gui/Flags.h>
 class IGraphicBufferProducer;
 struct MediaPuller;
 struct MediaSource;
@@ -70,7 +71,7 @@ struct WifiDisplaySource::PlaybackSession : public AHandler {
     status_t finishPlay();
     status_t pause();
 
-    sp<IGraphicBufferProducer> getSurfaceTexture();
+    sp<MediaSurfaceType> getSurfaceTexture();
 
     void requestIDRFrame();
 

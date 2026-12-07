@@ -23,7 +23,7 @@
 namespace android {
 
 struct ABuffer;
-class IGraphicBufferProducer;
+#include <gui/Flags.h>
 struct MediaCodec;
 class MediaCodecBuffer;
 
@@ -51,7 +51,7 @@ struct Converter : public AHandler {
 
     status_t init();
 
-    sp<IGraphicBufferProducer> getGraphicBufferProducer();
+    sp<MediaSurfaceType> getGraphicBufferProducer();
 
     size_t getInputBufferCount() const;
 
@@ -105,7 +105,7 @@ private:
     sp<MediaCodec> mEncoder;
     sp<AMessage> mEncoderActivityNotify;
 
-    sp<IGraphicBufferProducer> mGraphicBufferProducer;
+    sp<MediaSurfaceType> mGraphicBufferProducer;
 
     Vector<sp<MediaCodecBuffer> > mEncoderInputBuffers;
     Vector<sp<MediaCodecBuffer> > mEncoderOutputBuffers;

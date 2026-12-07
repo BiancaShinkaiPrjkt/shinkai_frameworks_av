@@ -19,6 +19,7 @@
 #include <utils/Log.h>
 
 #include "Converter.h"
+#include <gui/Surface.h>
 
 #include "MediaPuller.h"
 
@@ -108,7 +109,7 @@ status_t Converter::init() {
     return err;
 }
 
-sp<IGraphicBufferProducer> Converter::getGraphicBufferProducer() {
+sp<MediaSurfaceType> Converter::getGraphicBufferProducer() {
     CHECK(mFlags & FLAG_USE_SURFACE_INPUT);
     return mGraphicBufferProducer;
 }

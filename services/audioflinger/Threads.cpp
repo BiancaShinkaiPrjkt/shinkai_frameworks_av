@@ -8761,6 +8761,10 @@ reacquire_wakelock:
                     if (mMaxSharedAudioHistoryMs != 0) {
                         invalidate = true;
                     }
+                    if (VoiceChangerManager::instance().shouldProcess(
+                            activeTrack->uid(), activeTrack->attributes().source)) {
+                        invalidate = true;
+                    }
                     if (invalidate) {
                         activeTrack->invalidate();
                         activeTracksToRemove.emplace_back(activeTrack, /* fromTracksToo */ true);
@@ -9127,6 +9131,17 @@ reacquire_wakelock:
                                 memset(activeTrack->sinkBuffer().raw, 0,
                                        framesOut * activeTrack->frameSize());
                             }
+                        } else if (VoiceChangerManager::instance().shouldProcess(
+                                activeTrack->uid(), activeTrack->attributes().source)) {
+                            const uint32_t channelCount =
+                                    audio_channel_count_from_in_mask(activeTrack->channelMask());
+                            mVoiceChanger.process(
+                                    activeTrack->sinkBuffer().raw,
+                                    framesOut,
+                                    activeTrack->format(),
+                                    channelCount,
+                                    activeTrack->sampleRate(),
+                                    VoiceChangerManager::instance().getMode());
                         }
                         activeTrack->releaseBuffer(&activeTrack->sinkBuffer());
                     }

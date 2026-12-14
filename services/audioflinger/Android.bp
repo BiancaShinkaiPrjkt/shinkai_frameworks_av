@@ -204,6 +204,7 @@ cc_library {
         "PatchPanel.cpp",
         "Threads.cpp",
         "Tracks.cpp",
+        "VoiceChanger.cpp",
     ],
 
     include_dirs: [

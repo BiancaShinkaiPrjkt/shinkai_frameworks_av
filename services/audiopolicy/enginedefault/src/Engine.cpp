@@ -841,6 +841,7 @@ DeviceVector Engine::getDevicesForProductStrategy(product_strategy_t strategy) c
         DeviceVector wiredDevices = availableOutputDevices.getDevicesFromTypes({
                 AUDIO_DEVICE_OUT_WIRED_HEADSET,
                 AUDIO_DEVICE_OUT_WIRED_HEADPHONE,
+                AUDIO_DEVICE_OUT_LINE,
                 AUDIO_DEVICE_OUT_USB_HEADSET,
                 AUDIO_DEVICE_OUT_USB_DEVICE});
 

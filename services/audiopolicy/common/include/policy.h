@@ -293,6 +293,26 @@ static inline audio_devices_t apm_extract_one_audio_device(
         } else if (deviceTypes.count(AUDIO_DEVICE_OUT_SPDIF) != 0) {
             return AUDIO_DEVICE_OUT_SPDIF;
         } else {
+            // Simultaneous Bluetooth + wired/USB co-play: prefer wired/USB for volume
+            // attenuation so AVRCP absolute volume on BT does not force 0 dB onto wired/USB.
+            bool hasBt = false;
+            audio_devices_t wiredDevice = AUDIO_DEVICE_NONE;
+            for (audio_devices_t dev : deviceTypes) {
+                if (audio_is_a2dp_out_device(dev) || audio_is_ble_out_device(dev)) {
+                    hasBt = true;
+                } else if (dev == AUDIO_DEVICE_OUT_USB_HEADSET
+                        || dev == AUDIO_DEVICE_OUT_USB_DEVICE
+                        || dev == AUDIO_DEVICE_OUT_WIRED_HEADSET
+                        || dev == AUDIO_DEVICE_OUT_WIRED_HEADPHONE
+                        || dev == AUDIO_DEVICE_OUT_LINE) {
+                    if (wiredDevice == AUDIO_DEVICE_NONE) {
+                        wiredDevice = dev;
+                    }
+                }
+            }
+            if (hasBt && wiredDevice != AUDIO_DEVICE_NONE) {
+                return wiredDevice;
+            }
             std::vector<audio_devices_t> volumeDevices = android::Intersection(
                     deviceTypes, android::getAudioDeviceOutPickForVolumeSet());
             if (volumeDevices.empty() || volumeDevices.size() > 1) {

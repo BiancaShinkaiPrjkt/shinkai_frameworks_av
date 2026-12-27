@@ -1241,7 +1241,7 @@ void AudioPolicyManager::setBtWiredCoPlayEnabled(bool enabled)
     mBtWiredCoPlayEnabled = enabled;
 
     checkForDeviceAndOutputChanges();
-    updateCallAndOutputRouting(false /*forceVolumeReeval*/, 0 /*delayMs*/);
+    updateCallAndOutputRouting(true /*forceVolumeReeval*/, 0 /*delayMs*/);
 }
 
 const DeviceTypeSet& AudioPolicyManager::getCoPlayBtDeviceTypes()
@@ -1260,6 +1260,7 @@ const DeviceTypeSet& AudioPolicyManager::getCoPlayWiredDeviceTypes()
     static const DeviceTypeSet wiredDeviceTypes = {
         AUDIO_DEVICE_OUT_WIRED_HEADSET,
         AUDIO_DEVICE_OUT_WIRED_HEADPHONE,
+        AUDIO_DEVICE_OUT_LINE,
         AUDIO_DEVICE_OUT_USB_HEADSET,
         AUDIO_DEVICE_OUT_USB_DEVICE,
     };
@@ -1297,25 +1298,56 @@ void AudioPolicyManager::updateCoPlayOutput()
     auto isUsableForCoPlay = [](const sp<SwAudioOutputDescriptor>& desc) {
         return desc != nullptr && !desc->isDuplicated() && desc->mProfile != nullptr
                 && !desc->mProfile->isDirectOutput()
+                && (desc->getChannelMask() & AUDIO_CHANNEL_HAPTIC_ALL) == AUDIO_CHANNEL_NONE
                 && (desc->mFlags & (AUDIO_OUTPUT_FLAG_DIRECT | AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD
                         | AUDIO_OUTPUT_FLAG_MMAP_NOIRQ | AUDIO_OUTPUT_FLAG_BIT_PERFECT
-                        | AUDIO_OUTPUT_FLAG_SPATIALIZER)) == 0;
+                        | AUDIO_OUTPUT_FLAG_SPATIALIZER | AUDIO_OUTPUT_FLAG_RAW
+                        | AUDIO_OUTPUT_FLAG_VOIP_RX | AUDIO_OUTPUT_FLAG_INCALL_MUSIC
+                        | AUDIO_OUTPUT_FLAG_TTS)) == 0;
     };
 
-    sp<SwAudioOutputDescriptor> wiredOutput;
+    // Prefer deep-buffer / non-fast outputs so DuplicatingThread runs on a stable normal
+    // frame period (>= sub-output periods) instead of a 3 ms raw fast thread.
     sp<SwAudioOutputDescriptor> btOutput;
-    if (isUsableForCoPlay(mPrimaryOutput) && mPrimaryOutput->routesToAtLeastOne(wiredDevices)) {
-        wiredOutput = mPrimaryOutput;
-    }
+    int btScore = -1;
     for (size_t i = 0; i < mOutputs.size(); i++) {
         const sp<SwAudioOutputDescriptor>& desc = mOutputs.valueAt(i);
-        if (desc == wiredOutput || !isUsableForCoPlay(desc)) {
+        if (!isUsableForCoPlay(desc) || !desc->routesToAtLeastOne(btDevices)) {
             continue;
         }
-        if (wiredOutput == nullptr && desc->routesToAtLeastOne(wiredDevices)) {
-            wiredOutput = desc;
-        } else if (btOutput == nullptr && desc->routesToAtLeastOne(btDevices)) {
+        int score = 0;
+        if (desc->mFlags & AUDIO_OUTPUT_FLAG_DEEP_BUFFER) {
+            score = 3;
+        } else if ((desc->mFlags & AUDIO_OUTPUT_FLAG_FAST) == 0) {
+            score = 2;
+        } else if (desc != mPrimaryOutput) {
+            score = 1;
+        }
+        if (score > btScore) {
+            btScore = score;
             btOutput = desc;
+        }
+    }
+
+    sp<SwAudioOutputDescriptor> wiredOutput;
+    int wiredScore = -1;
+    for (size_t i = 0; i < mOutputs.size(); i++) {
+        const sp<SwAudioOutputDescriptor>& desc = mOutputs.valueAt(i);
+        if (desc == btOutput || !isUsableForCoPlay(desc)
+                || !desc->routesToAtLeastOne(wiredDevices)) {
+            continue;
+        }
+        int score = 0;
+        if ((desc->mFlags & AUDIO_OUTPUT_FLAG_FAST) == 0) {
+            score = 3;
+        } else if (desc == mPrimaryOutput) {
+            score = 2;
+        } else {
+            score = 1;
+        }
+        if (score > wiredScore) {
+            wiredScore = score;
+            wiredOutput = desc;
         }
     }
     if (wiredOutput == nullptr || btOutput == nullptr) {

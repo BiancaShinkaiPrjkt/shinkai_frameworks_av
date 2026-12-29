@@ -2050,6 +2050,25 @@ status_t AudioFlinger::setParameters(audio_io_handle_t ioHandle, const String8& 
             AudioParameter vcParam = AudioParameter(filteredKeyValuePairs);
             bool vcHandled = false;
             int vcValue = 0;
+            String8 vcStrValue;
+            // Support MIUI Security / MiSound preset parameters (passed through to vendor HAL too).
+            if (vcParam.get(String8("misound_voice_change_switch"), vcStrValue) == NO_ERROR) {
+                if (vcStrValue == "off") {
+                    VoiceChangerManager::instance().setMode(
+                            static_cast<int32_t>(VoiceChangerMode::ORIGINAL));
+                }
+            }
+            if (vcParam.get(String8("misound_voice_change_mode"), vcStrValue) == NO_ERROR) {
+                const int32_t mapped =
+                        VoiceChangerManager::modeFromMiSoundName(vcStrValue.c_str());
+                if (mapped >= 0) {
+                    VoiceChangerManager::instance().setMode(mapped);
+                }
+            }
+            if (vcParam.getInt(String8("misound_voice_change_uid"), vcValue) == NO_ERROR) {
+                VoiceChangerManager::instance().setTargetUid(
+                        vcValue >= 0 ? static_cast<uid_t>(vcValue) : 0);
+            }
             if (vcParam.getInt(String8("voice_changer_mode"), vcValue) == NO_ERROR) {
                 VoiceChangerManager::instance().setMode(vcValue);
                 vcParam.remove(String8("voice_changer_mode"));

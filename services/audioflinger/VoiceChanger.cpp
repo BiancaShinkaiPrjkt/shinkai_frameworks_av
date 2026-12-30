@@ -50,7 +50,7 @@ inline const TrigLut& trigLut() noexcept {
 }
 
 inline float lookupHann(float phase01) noexcept {
-    const float pos = phase01 * static_cast<float>(kLutSize);
+    const float pos = std::clamp(phase01, 0.0f, 1.0f) * static_cast<float>(kLutSize);
     const size_t idx = static_cast<size_t>(pos) & (kLutSize - 1);
     const float frac = pos - static_cast<float>(static_cast<size_t>(pos));
     const auto& tbl = trigLut().hann;
@@ -58,7 +58,7 @@ inline float lookupHann(float phase01) noexcept {
 }
 
 inline float lookupSine(float phase01) noexcept {
-    const float pos = phase01 * static_cast<float>(kLutSize);
+    const float pos = std::clamp(phase01, 0.0f, 1.0f) * static_cast<float>(kLutSize);
     const size_t idx = static_cast<size_t>(pos) & (kLutSize - 1);
     const float frac = pos - static_cast<float>(static_cast<size_t>(pos));
     const auto& tbl = trigLut().sine;
@@ -494,7 +494,7 @@ inline float VoiceChangerProcessor::processSample(ChannelState& ch,
         const float t = fRead - static_cast<float>(iRead);
 
         const size_t idx1 = iRead & kDelayBufferMask;
-        const size_t idx0 = (idx1 - 1) & kDelayBufferMask;
+        const size_t idx0 = (idx1 + kDelayBufferMask) & kDelayBufferMask;
         const size_t idx2 = (idx1 + 1) & kDelayBufferMask;
         const size_t idx3 = (idx1 + 2) & kDelayBufferMask;
 
